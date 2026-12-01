@@ -186,14 +186,26 @@ internal sealed class S3FileStorage(
         }, cancellationToken);
     }
 
-    public async Task<PresignedUploadUrl> GetPresignedUploadUrlAsync(
+    public Task<PresignedUploadUrl> GetPresignedUploadUrlAsync(
         string key,
         string contentType,
         long size,
         CancellationToken cancellationToken)
     {
+        return GetPresignedUploadUrlAsync(
+            key, contentType, size, ReadOnlyDictionary<string, string>.Empty, cancellationToken);
+    }
+
+    public async Task<PresignedUploadUrl> GetPresignedUploadUrlAsync(
+        string key,
+        string contentType,
+        long size,
+        IReadOnlyDictionary<string, string> metadata,
+        CancellationToken cancellationToken)
+    {
         ValidateContentType(contentType);
         ArgumentOutOfRangeException.ThrowIfNegative(size);
+        ArgumentNullException.ThrowIfNull(metadata);
         cancellationToken.ThrowIfCancellationRequested();
         var request = new GetPreSignedUrlRequest
         {
@@ -204,16 +216,21 @@ internal sealed class S3FileStorage(
             ContentType = contentType
         };
         request.Headers.ContentLength = size;
+        AddMetadata(request.Metadata, metadata);
         var expiresAt = GetPresignedUrlExpiration(request);
         request.Expires = expiresAt.UtcDateTime;
 
         var url = await transferUtility.S3Client.GetPreSignedURLAsync(request).WaitAsync(cancellationToken);
-        var headers = new ReadOnlyDictionary<string, string>(new Dictionary<string, string>
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             [HeaderKeys.ContentTypeHeader] = contentType
-        });
+        };
+        foreach (var name in request.Metadata.Keys)
+        {
+            headers.Add(name, request.Metadata[name]);
+        }
 
-        return new PresignedUploadUrl(url, expiresAt, headers);
+        return new PresignedUploadUrl(url, expiresAt, new ReadOnlyDictionary<string, string>(headers));
     }
 
     public Task<PresignedDownloadUrl> GetPresignedDownloadUrlAsync(

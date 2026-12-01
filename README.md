@@ -166,6 +166,35 @@ with HTTP GET. After an upload, verify the stored content before marking the
 application's file record ready. See [Storage behavior](#storage-behavior) for
 header, expiration, and stream ownership requirements.
 
+The metadata overload binds an operation marker to the signed PUT request:
+
+```csharp
+using PANiXiDA.Core.Application.Storage.Constants;
+
+var upload = await storage.GetPresignedUploadUrlAsync(
+    key: "personal/user-id/file-id",
+    contentType: "image/png",
+    size: 1024,
+    metadata: new Dictionary<string, string>
+    {
+        [FileMetadataNames.OperationAttemptId] = operationAttemptId.ToString()
+    },
+    cancellationToken: cancellationToken);
+```
+
+Pass metadata names without the `x-amz-meta-` prefix. The adapter validates them
+using the same rules as stream uploads, includes them in the signed request, and
+returns the corresponding `x-amz-meta-*` headers in `RequiredHeaders`.
+The client must send every returned header unchanged; missing or modified signed
+metadata invalidates the signature. Read the stored marker through
+`GetMetadataAsync` after upload to correlate the version with the application operation.
+The existing overload remains available for uploads without caller metadata.
+
+Signed URLs are reusable until expiration. Expiration limits when a request may
+start; an upload already in progress can complete later. Applications must coordinate
+their operation state and active version rather than treating expiration as proof
+that every upload has stopped. Browser CORS rules must allow the required metadata headers.
+
 ## Configuration
 
 Configure an existing bucket and the AWS SDK endpoint in `appsettings.json`:

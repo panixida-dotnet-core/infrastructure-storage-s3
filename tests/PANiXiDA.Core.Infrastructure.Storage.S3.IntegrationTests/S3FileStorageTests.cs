@@ -10,6 +10,7 @@ using Amazon.S3.Model;
 using Microsoft.Extensions.DependencyInjection;
 using PANiXiDA.Core.Application.Storage;
 using PANiXiDA.Core.Application.Storage.Constants;
+using PANiXiDA.Core.Application.Storage.Models;
 using PANiXiDA.Core.Infrastructure.Storage.S3.IntegrationTests.Infrastructure;
 
 namespace PANiXiDA.Core.Infrastructure.Storage.S3.IntegrationTests;
@@ -266,6 +267,77 @@ public sealed class S3FileStorageTests : IClassFixture<SeaweedFsContainerFixture
         (await ReadTextAsync(_storage, key)).ShouldBe(text);
     }
 
+    [Theory(DisplayName = "Signed uploads store operation metadata on the new version and preserve the old version")]
+    [InlineData("folder/file.txt", "replacement")]
+    [InlineData("папка/файл + %23.txt", "данные")]
+    [InlineData("empty.txt", "")]
+    public async Task PresignedUpload_Should_RetainOperationMetadata_When_ContentIsReplaced(string key, string text)
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var original = new MemoryStream("original"u8.ToArray());
+        var previous = await _storage.UploadAsync(
+            key, original, "text/plain",
+            new Dictionary<string, string> { [FileMetadataNames.OperationAttemptId] = "previous-attempt" }, token);
+        var attemptId = Guid.NewGuid().ToString();
+        var bytes = Encoding.UTF8.GetBytes(text);
+        var upload = await _storage.GetPresignedUploadUrlAsync(
+            key, "text/plain", bytes.LongLength,
+            new Dictionary<string, string>
+            {
+                [FileMetadataNames.OperationAttemptId] = attemptId,
+                ["label"] = "report + / % ="
+            }, token);
+        upload.RequiredHeaders["x-amz-meta-operation-attempt-id"].ShouldBe(attemptId);
+        using var http = new HttpClient();
+        using var request = CreateUploadRequest(upload, bytes);
+
+        using var response = await http.SendAsync(request, token);
+
+        response.EnsureSuccessStatusCode();
+        var current = await _storage.GetMetadataAsync(key, token);
+        current.ShouldNotBeNull();
+        current.VersionId.ShouldNotBeNullOrWhiteSpace();
+        current.VersionId.ShouldNotBe(previous.VersionId);
+        current.ContentType.ShouldBe("text/plain");
+        current.Size.ShouldBe(bytes.LongLength);
+        current.Metadata[FileMetadataNames.OperationAttemptId].ShouldBe(attemptId);
+        current.Metadata["label"].ShouldBe("report + / % =");
+        var exact = await _storage.GetMetadataAsync(key, current.VersionId!, token);
+        exact.ShouldNotBeNull();
+        exact.Metadata[FileMetadataNames.OperationAttemptId].ShouldBe(attemptId);
+        previous.VersionId.ShouldNotBeNullOrWhiteSpace();
+        var earlier = await _storage.GetMetadataAsync(key, previous.VersionId!, token);
+        earlier.ShouldNotBeNull();
+        earlier.Metadata[FileMetadataNames.OperationAttemptId].ShouldBe("previous-attempt");
+        earlier.Size.ShouldBe(original.Length);
+        (await ReadTextAsync(_storage, key)).ShouldBe(text);
+    }
+
+    [Theory(DisplayName = "Signed uploads reject missing or changed operation metadata")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PresignedUpload_Should_RejectRequest_When_SignedMetadataIsMissingOrChanged(bool changeValue)
+    {
+        var token = TestContext.Current.CancellationToken;
+        var upload = await _storage.GetPresignedUploadUrlAsync(
+            "protected.txt", "text/plain", 7,
+            new Dictionary<string, string> { [FileMetadataNames.OperationAttemptId] = Guid.NewGuid().ToString() },
+            token);
+        using var http = new HttpClient();
+        using var request = CreateUploadRequest(upload, "content"u8.ToArray());
+        const string headerName = "x-amz-meta-operation-attempt-id";
+        request.Headers.Remove(headerName).ShouldBeTrue();
+        if (changeValue)
+        {
+            request.Headers.Add(headerName, Guid.NewGuid().ToString());
+        }
+
+        using var response = await http.SendAsync(request, token);
+
+        response.StatusCode.ShouldBe(HttpStatusCode.Forbidden);
+        (await _storage.GetMetadataAsync("protected.txt", token)).ShouldBeNull();
+    }
+
     [Theory(DisplayName = "Signed uploads reject a changed content length or content type")]
     [InlineData(true)]
     [InlineData(false)]
@@ -450,7 +522,7 @@ public sealed class S3FileStorageTests : IClassFixture<SeaweedFsContainerFixture
 
         var copied = await _storage.CopyAsync(
             sourceKey, source.VersionId!, destinationKey, "text/plain", bytes.LongLength,
-            new Dictionary<string, string> { [FileMetadataNames.RelocationAttemptId] = "attempt-1" }, token);
+            new Dictionary<string, string> { [FileMetadataNames.OperationAttemptId] = "attempt-1" }, token);
 
         copied.VersionId.ShouldNotBeNullOrWhiteSpace();
         copied.VersionId.ShouldNotBe(source.VersionId);
@@ -465,7 +537,7 @@ public sealed class S3FileStorageTests : IClassFixture<SeaweedFsContainerFixture
         metadata.ContentType.ShouldBe("text/plain");
         metadata.Size.ShouldBe(bytes.LongLength);
         metadata.Metadata.Count.ShouldBe(1);
-        metadata.Metadata[FileMetadataNames.RelocationAttemptId].ShouldBe("attempt-1");
+        metadata.Metadata[FileMetadataNames.OperationAttemptId].ShouldBe("attempt-1");
         await using (var downloaded = await _storage.DownloadAsync(destinationKey, copied.VersionId!, token))
         {
             (await SHA256.HashDataAsync(downloaded, token)).ShouldBe(SHA256.HashData(bytes));
@@ -507,6 +579,20 @@ public sealed class S3FileStorageTests : IClassFixture<SeaweedFsContainerFixture
     {
         _scope.Dispose();
         await _services.DisposeAsync();
+    }
+
+    private static HttpRequestMessage CreateUploadRequest(PresignedUploadUrl upload, byte[] bytes)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Put, upload.Url) { Content = new ByteArrayContent(bytes) };
+        foreach (var header in upload.RequiredHeaders)
+        {
+            if (!request.Headers.TryAddWithoutValidation(header.Key, header.Value))
+            {
+                request.Content.Headers.TryAddWithoutValidation(header.Key, header.Value).ShouldBeTrue();
+            }
+        }
+
+        return request;
     }
 
     private static async Task<string> ReadTextAsync(IFileStorage storage, string key)
