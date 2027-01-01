@@ -27,8 +27,10 @@ jobs:
         uses: PANiXiDA-Infrastructure/ci-cd/.github/workflows/dotnet-sonar.yml@main
         with:
           project-key: ${{ vars.SONAR_PROJECT_KEY }}
+          use-wireguard: true
         secrets:
           sonar-token: ${{ secrets.SONAR_TOKEN }}
+          wireguard-config: ${{ secrets.WIREGUARD_CONFIG }}
           registry-user: ${{ secrets.REGISTRY_USER }}
           registry-token: ${{ secrets.REGISTRY_TOKEN }}
 
